@@ -1,0 +1,23 @@
+# Example input file for the TLE-Propagator package.
+
+satellite:
+  # Option 1: Provide a NORAD ID, the TLE file will be downloaded automatically from Celestrak
+  norad_id: 52158
+  # Option 2: Provide a TLE file path
+  # tle_file: "data/tle.txt"
+
+propagation:
+  start_time: 0         # seconds since TLE epoch
+  end_time: 1200        # seconds since TLE epoch
+  time_step: 60         # seconds
+  integrator: "rk54"    # options: "euler", "rk4", "rk5", "rk54"
+  integrator_options:   # optional, only valid for rk54
+    rtol: 1.0e-8
+    atol: 1.0e-10       # scalar, or a list of 6 values (one per state)
+    dt0: 10.0           # initial step in seconds
+    dtmin: 0.01         # minimum step in seconds
+  force_model:
+    j2: true            # J2 zonal harmonic
+    drag: true          # atmospheric drag 
+    srp: true           # solar radiation pressure
+    third_body: true    # third body perturbations (Sun, Moon)

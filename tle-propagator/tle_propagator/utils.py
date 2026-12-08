@@ -19,10 +19,12 @@ def request_tle(norad_id: str) -> list[str]:
         list[str]: The TLE lines as a list of strings.
     """
     # Make a request to Celestrak to get the TLE data for the given NORAD ID
-    url = ('https://celestrak.org/NORAD/elements/gp.php?CATNR=' + norad_id)
-    response = urllib.request.urlopen(url).read().decode('utf-8')
-    lines = response.splitlines()
-
+    url = f"https://celestrak.org/NORAD/elements/gp.php?CATNR={norad_id}&FORMAT=tle"
+    with urllib.request.urlopen(url, timeout=15) as response:
+        text = response.read().decode("utf8")
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if not any(ln.startswith("1 ") for ln in lines):
+        raise ValueError(f"no TLE returned for NORAD ID {norad_id}: {text.strip()[:100]!r}")
     return lines
 
 def request_horizon(

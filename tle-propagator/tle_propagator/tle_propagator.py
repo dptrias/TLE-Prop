@@ -1,7 +1,7 @@
 """
 TLE Propagator module using SGP4 algorithm.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
@@ -15,21 +15,20 @@ from .propagator.propagator import PropagationResult, Propagator
 
 
 @dataclass
-class Config:
-    """
-    Configuration for TLE Propagator.
+class ForceModelConfig:
+    j2: bool = True
+    drag: bool = False
+    srp: bool = False
+    third_body: bool = False
 
-    Attributes:
-        input_file: Path to the TLE input file.
-        output_dir: Directory to write outputs to.
-        times: Tuple containing start time, end time, and time step in seconds.
-        plot: Whether to generate plots.
-    """
+@dataclass
+class Config:
     output_dir: Path
-    times: tuple[float, float, float] # (ti, tf, dt) in seconds
+    times: tuple[float, float, float]  # (ti, tf, dt) in seconds
+    integrator: str = "rk4"
+    integrator_options: dict = field(default_factory=dict)
+    force_model: ForceModelConfig = field(default_factory=ForceModelConfig)
     plot: bool = False
-    # integrator: str 
-    # force_model: str
 class TLEPropagator:
     """
     Encapsulate tle-prop behaviors.
@@ -58,21 +57,11 @@ class TLEPropagator:
         self.tle_data = tle
         self.cfg = config        
 
-    def check_time_validity(self) -> None:
-        """Check if the requested propagation times are valid for the given TLE according to the rules."""
-        ti, tf, _ = self.cfg.times
-        T_orb = 2 * PI * np.sqrt(((self.satellite.a * wgs84.radiusearthkm) ** 3) / wgs84.mu)  # Orbital period in seconds
-        if np.abs(ti) > 24*3600:
-            print("Warning: Initial time is more than 24 hours from TLE epoch. Not acceptable for submission.")
-        if (tf - ti) < 0.1*T_orb or (tf - ti) > 7*T_orb:
-            print(f"Warning: Propagation {tf - ti:.2f} seconds duration is not between 0.1 and 7 orbital periods ({0.1*T_orb:.2f} to {7*T_orb:.2f} seconds). Not acceptable for submission.")
-
     def run(self) -> None:
         """Orchestration of the module."""
         # Parse TLE data and initialize Satrec object
         assert twoline2rv(self.tle_data[1], self.tle_data[2], wgs84)
         self.satellite = Satrec.twoline2rv(self.tle_data[1], self.tle_data[2])
-        self.check_time_validity()
 
         t_vec =  np.linspace(
                     self.cfg.times[0],
@@ -104,9 +93,45 @@ class TLEPropagator:
         # Integrated orbit
         self.propagations["integrated"] = (
             self.propagator.propagate_int_fm(
-                integrator = self.cfg.force_model.integrator,
+                integrator = self.cfg.integrator,
                 force_model = force_model,
                 state0 = state0_sgp4,
-                times = t_vec
+                times = t_vec,
+                **self.cfg.integrator_options,
             )
         )
+
+        # Reference SGP4 orbit for comparison
+        self.propagations["sgp4_ref"] = (
+            self.propagator.propagate_sgp4( 
+                times = self.propagations["integrated"].times
+            )
+        )
+
+        if self.cfg.plot:
+            self.plots.extend(
+                plot_pos_vel(
+                    time = self.propagations["integrated"].times,
+                    orbit = self.propagations["integrated"].orbit,
+                    sat_id = self.satellite.satnum, 
+                    output_dir = self.cfg.output_dir,
+                )
+            )
+            self.propagations["integrated"].orbit.compare_orbit(self.propagations["sgp4_ref"].orbit)
+            self.plots.extend(
+                plot_pos_vel(
+                    time = self.propagations["integrated"].times,
+                    orbit = self.propagations["integrated"].orbit,
+                    sat_id = self.satellite.satnum, 
+                    output_dir = self.cfg.output_dir,
+                    residual = True
+                )
+            )
+            self.plots.append(
+                plot_kepler_grouped(
+                    time = self.propagations["integrated"].times,
+                    kepler = self.propagations["integrated"].orbit.kepler,
+                    sat_id = self.satellite.satnum,
+                    output_dir = self.cfg.output_dir
+                )
+            )

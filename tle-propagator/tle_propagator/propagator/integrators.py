@@ -21,6 +21,8 @@ Each integrator receives:
 
 from collections.abc import Callable
 from time import perf_counter
+import inspect
+from functools import wraps
 
 import numpy as np
 
@@ -48,21 +50,28 @@ def integrator(name: str):
     """
     def decorator(func: Callable) -> Callable:
         
+        @wraps(func)
         def wrapper(
             state0: np.ndarray,
             dynamics: Callable[[float, np.ndarray], np.ndarray],
             **kwargs
         ) -> IntegrationResult:
-            start = perf_counter() # Start timing
+            start = perf_counter()
             y, t = func(state0, dynamics, **kwargs)
-            end = perf_counter() # End timing
-            elapsed = end - start
-            return IntegrationResult(states = y, times = t, elapsed = elapsed)
+            elapsed = perf_counter() - start
+            return IntegrationResult(states=y, times=t, elapsed=elapsed)
 
         INTEGRATOR_REGISTRY[name] = wrapper
         return wrapper
-    
+
     return decorator
+
+def get_integrator_options(name: str) -> set[str]:
+    """
+    Names of the optional parameters an integrator accepts.
+    """
+    params = inspect.signature(get_integrator(name)).parameters
+    return {p for p in params if p not in ("y0", "dynamics", "times")}
 
 def get_integrator(name: str) -> Callable:
     """
@@ -109,13 +118,13 @@ class Euler:
 def euler(
     y0: np.ndarray,
     dynamics: Callable,
-    time: np.ndarray
+    times: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray]:
     """
     Explict Euler method over a time vector.
     """
-    N_steps = len(time)
-    t = time
+    N_steps = len(times)
+    t = times
     integrator = Euler(dynamics)
     y = allocate_solution(y0, len(t))
 
@@ -123,8 +132,8 @@ def euler(
         y[:, i] = integrator.step(t[i-1], y[:, i-1], t[i] - t[i-1]) 
     return y, t
 
-# Tsitouras 5(4) Runge-Kutta method
-# Butcher tableau coefficients
+# Runge-Kutta 5(4) method
+# Butcher tableau coefficients derived by Tsitouras (2011)
 C_TS  = np.array([0, 0.161, 0.327, 0.9, 0.9800255409045097, 1.0, 1.0]).T
 B5_TS = np.array([0.09646076681806523, 0.01, 0.4798896504144996, 1.379008574103742, -3.290069515436081, 2.324710524099774, 0.0]).T
 B4_TS = np.array([0.001780011052226, 0.000816434459657, -0.007880878010262, 0.144711007173263, -0.582357165452555, 0.458082105929187, 1.0/66.0]).T
@@ -137,26 +146,32 @@ A_TS  = np.array([
     [5.86145544294642,      -12.92096931784711, 8.159367898576159,  -0.07158497328140100, -0.02826905039406838, 0.0,               0.0],
     [0.09646076681806523,   0.01,               0.4798896504144996, 1.379008574103742,    -3.290069515436081,   2.324710524099774, 0.0]
 ])
-class Tsitouras45:
+class RungeKutta45:
     """
-    Tsitouras 5(4) Runge–Kutta integrator with FSAL and embedded error estimate.
+    Runge Kutta 5(4) integrator with FSAL and embedded error estimate.
+    Error control uses mixed absolute and relative tolerances.
     Reference: https://www.sciencedirect.com/science/article/pii/S0898122111004706
     """
 
     def __init__(
         self,
         f: Callable[[float, np.ndarray], np.ndarray],
-        dt: float,
-        tol: float = 1,
-        dtmin: float = 1e-2
+        rtol: float = 1e-6,
+        atol: float | np.ndarray = 1e-9,
+        dtmin: float = 1e-2,
+        safety: float = 0.9,
+        fac_min: float = 0.2,
+        fac_max: float = 5.0,
     ) -> None:
         self.f = f
-        self.dt = dt
-        self.tol = tol
+        self.rtol = rtol
+        self.atol = np.asarray(atol, dtype=float)  # scalar or one value per state
         self.dtmin = dtmin
-
+        self.safety = safety
+        self.fac_min = fac_min
+        self.fac_max = fac_max
         # Preallocate work arrays for the state vector
-        self.k = np.empty((7, 6), dtype=float)  # Stages k0..k6
+        self.k = np.empty((7, 6), dtype=float)  # Stages k0..k6 
         self.yi = np.empty(6, dtype=float)      # Intermediate y
 
     def step(
@@ -193,114 +208,126 @@ class Tsitouras45:
         # 5th-order and 4th-order solutions
         return y + dt * (B5_TS @ k), y + dt * (B4_TS @ k), k[6, :] # type: ignore
     
-    def step_size(self, dt: float, E_i: float) -> float:
+
+    def error_norm(self, y: np.ndarray, y5: np.ndarray, y4: np.ndarray) -> float:
         """
-        dt_i+1 = 0.9 * dt_i * (TOL / E_i)^(1/5)
+        Scaled RMS error. A value <= 1 means the step meets the tolerance.
+        scale_i = atol_i + rtol * max(|y_i|, |y5_i|)
         """
-        return (0.9 * dt * (self.tol / E_i) ** 0.2)
-    
-@integrator("tsit45")
-def tsit45(
+        scale = self.atol + self.rtol * np.maximum(np.abs(y), np.abs(y5))
+        return float(np.sqrt(np.mean(((y5 - y4) / scale) ** 2)))
+
+    def step_size(self, dt: float, err: float) -> float:
+        """
+        dt_new = dt * clip(safety * err^(-1/5), fac_min, fac_max)
+        """
+        if err == 0.0:
+            return dt * self.fac_max
+        factor = self.safety * err ** (-0.2)
+        return dt * min(self.fac_max, max(self.fac_min, factor))
+
+
+@integrator("rk54")
+def rk54(
     y0: np.ndarray,
     dynamics: Callable,
-    t0: float,
-    tf: float,
-    tol: float = 1,
+    times: np.ndarray,
+    rtol: float = 1e-6,
+    atol: float | np.ndarray = 1e-9,
     dt0: float = 1.0,
     dtmin: float = 1e-2,
 ) -> tuple[np.ndarray, np.ndarray]:
     """
-    Tsitouras 5(4) Runge-Kutta integrator with adaptive step size.
+    Runge Kutta 5(4) integrator with adaptive step size.
     """
-    # Calculate maximum number of steps based on minimum step size
-    # Add a small buffer to ensure we can reach tf even with floating point issues
-    max_steps = int(np.round((tf - t0) / dtmin)) + 1
+    t0, tf = times[0], times[-1]
+    if tf < t0:
+        raise ValueError("Final time tf must be greater than or equal to initial time t0.")
+    if dt0 <= 0 or dtmin <= 0:
+        raise ValueError("dt0 and dtmin must be positive.")
 
-    # Preallocate solution arrays
-    times = np.zeros(max_steps)
-    states = allocate_solution(y0, max_steps)
-    
-    # Initial conditions
-    times[0] = 0.0
-    
+    max_steps = int(np.round((tf - t0) / dtmin)) + 1
+    capacity = min(max_steps, max(1024, int(np.ceil((tf - t0) / max(dt0, dtmin))) + 16))
+
+    times = np.zeros(capacity)
+    states = allocate_solution(y0, capacity)
+
     t = 0.0
     tf_rel = tf - t0
     y = y0
     dt = dt0
-    
-    integrator = Tsitouras45(dynamics, dt=dt, tol=tol, dtmin=dtmin)
+
+    integrator = RungeKutta45(dynamics, rtol=rtol, atol=atol, dtmin=dtmin)
     k1: np.ndarray | None = None
-    
     step_idx = 0
-    
+
     while (t - tf_rel) < -1e-12 and step_idx < max_steps - 1:
         if t + dt > tf_rel:
             dt = tf_rel - t
-            
+
         y5, y4, k1_next = integrator.step(t, y, dt, k1)
-        E_i = np.linalg.norm(y5 - y4, ord=2)
-        
-        dt_new = integrator.step_size(dt, float(E_i))
-        
-        # Check if we should accept the step
-        # Accept if error is within tolerance OR if we are already at minimum step size
-        if E_i <= tol or dt <= dtmin * 1.001:
-            # Accept step
+        err = integrator.error_norm(y, y5, y4)
+        dt_new = integrator.step_size(dt, err)
+
+        # Accept if scaled error is within tolerance or if step size is at minimum
+        if err <= 1.0 or dt <= dtmin * 1.001:
             t += dt
             y = y5
             step_idx += 1
+            # If the arrays are full double their size
+            if step_idx >= capacity:
+                new_capacity = min(max_steps, capacity * 2)
+                new_times = np.zeros(new_capacity)
+                new_times[:capacity] = times
+                new_states = np.zeros((6, new_capacity), dtype=y0.dtype)
+                new_states[:, :capacity] = states
+                times = new_times
+                states = new_states
+                capacity = new_capacity
             times[step_idx] = t
             states[:, step_idx] = y
-            k1 = k1_next
-            
-            # Update dt for next step
-            dt = max(dt_new, dtmin)
-        else:
-            # Reject step
-            k1 = None # Reset FSAL
-            # Retry with smaller step, but not smaller than dtmin
-            dt = max(dt_new, dtmin)
-            
-    return states[:, :step_idx+1], times[:step_idx+1] + t0
+            k1 = k1_next.copy()  # copy, because k1_next is a view into integrator.k
+        # On rejection keep k1: f(t, y) has not changed, so FSAL is still valid
 
-@integrator("tsit4")
-def tsit4(
+        dt = max(dt_new, dtmin)
+
+    return states[:, :step_idx + 1], times[:step_idx + 1] + t0
+
+@integrator("rk4")
+def rk4(
     y0: np.ndarray,
     dynamics: Callable,
     times: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray]:
     """
-    Fixed-step Tsitouras 4th-order Runge-Kutta integrator.
+    Fixed-step 4th-order Runge-Kutta integrator.
     """
     N_steps = len(times)
     t = times
 
     y = allocate_solution(y0, len(t))
 
-    integrator = Tsitouras45(dynamics, dt = t[1] - t[0])
-
-    k1: np.ndarray | None = None
+    integrator = RungeKutta45(dynamics)
 
     for i in range(1, N_steps):
-        _, y[:, i], k1 = integrator.step(t[i-1], y[:, i-1], t[i] - t[i-1], k1) # Perform step, keep only the 4th-order solution
+        _, y[:, i], _ = integrator.step(t[i-1], y[:, i-1], t[i] - t[i-1], None) # Perform step, keep only the 4th-order solution
 
     return y, t
-
-@integrator("tsit5")
-def tsit5(
+@integrator("rk5")
+def rk5(
     y0: np.ndarray,
     dynamics: Callable,
     times: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray]:
     """
-    Fixed-step Tsitouras 4th-order Runge-Kutta integrator.
+    Fixed-step 5th-order Runge-Kutta integrator.
     """
     N_steps = len(times)
     t = times
 
     y = allocate_solution(y0, len(t))
 
-    integrator = Tsitouras45(dynamics, dt=t[1] - t[0])
+    integrator = RungeKutta45(dynamics)
 
     k1: np.ndarray | None = None
 
